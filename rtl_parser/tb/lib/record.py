@@ -33,6 +33,10 @@ FIELDS = [
 RECORD_BITS = sum(width for _, width in FIELDS)   # 644
 RECORD_BYTES = (RECORD_BITS + 7) // 8             # 81
 
+# Payload fields in absent-mask bit order (pkg_types ABS_*: bit i = field i)
+PAYLOAD = [name for name, _ in FIELDS[7:]]
+ABSENT_BIT = {name: i for i, name in enumerate(PAYLOAD)}
+
 
 # ---- 2. Pack: shift each field in, MSB field first ----
 def pack(values):
@@ -44,6 +48,15 @@ def pack(values):
     return record
 
 
-# ---- 3. Byte form for the diff: little-endian, byte 0 = lowest bits ----
+# ---- 3. Unpack: inverse of pack ----
+def unpack(record):
+    values = {}
+    for name, width in reversed(FIELDS):
+        values[name] = record & ((1 << width) - 1)
+        record >>= width
+    return values
+
+
+# ---- 4. Byte form for the diff: little-endian, byte 0 = lowest bits ----
 def to_bytes(record):
     return record.to_bytes(RECORD_BYTES, "little")

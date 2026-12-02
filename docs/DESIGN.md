@@ -122,7 +122,23 @@ according to messageLength, and only if msg_splitter marks the message good.
 For schema v17 that is the same clock as the last needed byte. Messages with
 a larger blockLength (e.g. v18) wait for their extra bytes.
 
-## 7. Planned additions
+## 7. sbe_decoder: message window
+
+* `win_q`: 11 x 64-bit registers (88 bytes; the largest decoded v17
+  template, Order_MBO_50, is 84). Message beat k is written into slot k;
+  beats past slot 10 (bytes of a larger blockLength) are not stored.
+* On the message's tlast beat, fields are sliced at fixed v17 offsets from
+  the window including that beat, selected by templateId, and the record is
+  registered. Message byte i is slot i / 8, lane i % 8; body offset 0 is
+  message byte 12.
+* The record register is the only buffer. While a record waits with ready
+  low, sbe_decoder stalls its input.
+* **Rate:** the shortest decoded message (MassDeleteOrders_MBO_52, 40 bytes)
+  is 5 beats, so sbe_decoder produces at most one record every 5 clocks.
+  Downstream must accept at least one record every 5 clocks, or the input
+  stalls.
+
+## 8. Planned additions
 
 * **Phase 3 (ID lookup):** an early sideband from sbe_decoder with securityID
   and templateId, valid as soon as message bytes 12-19 arrive (securityID is
