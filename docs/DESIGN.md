@@ -132,11 +132,21 @@ a larger blockLength (e.g. v18) wait for their extra bytes.
   registered. Message byte i is slot i / 8, lane i % 8; body offset 0 is
   message byte 12.
 * The record register is the only buffer. While a record waits with ready
-  low, sbe_decoder stalls its input.
-* **Rate:** the shortest decoded message (MassDeleteOrders_MBO_52, 40 bytes)
-  is 5 beats, so sbe_decoder produces at most one record every 5 clocks.
-  Downstream must accept at least one record every 5 clocks, or the input
-  stalls.
+  low, the next message keeps filling the window. The input stalls only
+  when that message's tlast beat arrives and the record is still waiting:
+  `s_axis_tready = !(s_axis_tlast && m_rec_valid && !m_rec_ready)`.
+  (msg_splitter computes tvalid/tkeep/tlast in a block separate from its
+  tready-dependent logic, so this tready can depend on tlast.)
+* **Per-record slack** = the beats until the next message's tlast. The
+  record must be taken by the clock that tlast arrives; ready may be low on
+  every clock before it.
+  * Behind a MassDeleteOrders_MBO_52 (40 bytes, 5 beats): 5 clocks, ready
+    low for up to 4. `test_soft_stall` measures 0 stall clocks for 1-4 on
+    back-to-back MassDeletes, and stalls from 5 on.
+  * Behind a shorter skipped message: less (a 12-16 byte message is 2
+    beats: ready low for at most 1 clock).
+* **Rate:** the shortest decoded message (MassDeleteOrders_MBO_52) is 5
+  beats, so sbe_decoder produces at most one record every 5 clocks.
 
 ## 8. Planned additions
 

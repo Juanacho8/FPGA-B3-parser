@@ -3,10 +3,11 @@
 # 1. row_record(row): one intent row -> record values for record.pack().
 #    Every payload field not in row["fields"] is absent (value 0): this
 #    covers both template-missing and version-absent fields.
-# 2. expected(folder, feed): (key, record) in wire order, key =
-#    (channel, sequenceVersion, sequenceNumber, msg_index). Only templates
-#    50/51/52, only packets present in that feed's pcap, and in faulty
-#    packets (manifest "faults") only messages before the fault.
+# 2. expected(folder, feed): (key, record) in that feed's wire order (its
+#    pcap's packet order, then msg_index), key = (channel, sequenceVersion,
+#    sequenceNumber, msg_index). Only templates 50/51/52, only packets
+#    present in that feed's pcap, and in faulty packets (manifest "faults")
+#    only messages before the fault.
 
 import json
 import struct
@@ -60,12 +61,12 @@ def key(values):
 
 # ---- 2. A whole data set ----
 def expected(folder, feed="A"):
-    # 2a. Packets actually in the pcap
-    present = set()
+    # 2a. Packets actually in the pcap, with their position in it
+    position = {}
     for payload in pcap.payloads(folder / f"feed{feed}.pcap"):
         if len(payload) >= 16:
             channel, _, version, seq = struct.unpack_from("<BBHI", payload, 0)
-            present.add((channel, version, seq))
+            position.setdefault((channel, version, seq), len(position))
 
     # 2b. Faulty packets: messages from the fault on are not expected
     manifest = json.loads((folder / "manifest.json").read_text())
@@ -75,15 +76,16 @@ def expected(folder, feed="A"):
             pkt = (fault["channel"], fault["sequenceVersion"], fault["sequenceNumber"])
             cut[pkt] = fault["messages_before"]
 
-    # 2c. Rows in wire order
+    # 2c. Rows, then sorted into wire order
     out = []
     for line in (folder / "intent.jsonl").read_text().splitlines():
         row = json.loads(line)
         pkt = (row["channel"], row["sequenceVersion"], row["sequenceNumber"])
-        if row["templateId"] not in DECODED or pkt not in present:
+        if row["templateId"] not in DECODED or pkt not in position:
             continue
         if pkt in cut and row["index"] >= cut[pkt]:
             continue
         values = row_record(row)
         out.append((key(values), record.pack(values)))
+    out.sort(key=lambda kv: (position[kv[0][:3]], kv[0][3]))
     return out

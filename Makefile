@@ -7,7 +7,7 @@ export PATH := $(CURDIR)/.venv/bin:$(PATH)
 UNIT_DIR   := rtl_parser/tb/unit
 UNIT_TESTS := $(notdir $(patsubst %/,%,$(dir $(wildcard $(UNIT_DIR)/*/Makefile))))
 
-.PHONY: sim-all clean gen-data
+.PHONY: sim-all e2e clean gen-data
 
 # ---- 2a. Generated feeds for the tests (data/ is gitignored) ----
 gen-data:
@@ -17,6 +17,11 @@ sim-%:
 	$(MAKE) -C $(UNIT_DIR)/$*
 
 sim-all: $(addprefix sim-,$(UNIT_TESTS))
+
+# ---- 2b. End to end: msg_splitter -> sbe_decoder vs intent.jsonl, every
+#          generated set, feeds A and B, 0% and 20% stalls ----
+e2e:
+	$(MAKE) -C $(UNIT_DIR)/sbe_decoder COCOTB_TEST_FILTER=test_e2e
 
 # ---- 3. Clean ----
 clean:

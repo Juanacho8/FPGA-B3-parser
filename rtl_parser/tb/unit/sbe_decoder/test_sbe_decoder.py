@@ -5,8 +5,12 @@
 #    rises one clock after the decoder accepts the Order's last beat.
 # 2. Hand-made: 51, 52, Order at versions 14 / 15 / 18 (absent fields, extra
 #    bytes), unknown template, and a truncated message (no record).
-# 3. End to end on every generated set, without and with random stalls:
-#    records vs intent.jsonl (tb/ref), byte for byte.
+# 3. Soft stall: back-to-back MassDeletes with m_rec_ready held low for N
+#    clocks after each record appears. N <= 4: the decoder input never
+#    stalls. N > 4: it stalls, and no record is lost or duplicated.
+# 4. End to end (test_e2e_*) on every generated set, feeds A and B, without
+#    and with 20% random stalls: records vs intent.jsonl (tb/ref), byte for
+#    byte. One summary line per run.
 
 import json
 import os
@@ -43,15 +47,17 @@ SCHEMA_BLOCK = {50: 72, 51: 52, 52: 28}
 
 
 # ---- 1. Bench ----
-async def start(dut, stall=0.0):
+async def start(dut, stall=0.0, sink=True):
     cocotb.start_soon(Clock(dut.clk, 6400, unit="ps").start())   # 156.25 MHz
     source = axis.AxisSource(dut, dut.clk, "s_axis", stall=stall)
-    sink = RecordSink(dut, dut.clk, stall=stall)
+    rec_sink = RecordSink(dut, dut.clk, stall=stall) if sink else None
+    dut.m_rec_ready.value = 0
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 3)
     dut.rst_n.value = 1
-    cocotb.start_soon(sink.run())
-    return source, sink
+    if rec_sink:
+        cocotb.start_soon(rec_sink.run())
+    return source, rec_sink
 
 
 def check(expected, actual, name):
@@ -166,25 +172,102 @@ async def test_handmade(dut):
     check(exp, sink.records, "handmade")
 
 
-async def run_sets(dut, stall):
+# ---- 4. Soft stall ----
+async def hold_sink(dut, hold, records):
+    """m_rec_ready low for the first `hold` clocks of each record, then high."""
+    seen = 0   # clocks the current record has been valid
+    while True:
+        dut.m_rec_ready.value = int(seen >= hold)
+        await ReadOnly()
+        if dut.m_rec_valid.value == 1:
+            if seen >= hold:
+                records.append(int(dut.m_rec.value))
+                seen = 0
+            else:
+                seen += 1
+        await RisingEdge(dut.clk)
+
+
+async def input_monitor(dut, counts):
+    """Counts the decoder's input stall clocks and its accepted tlast beats."""
+    d = dut.u_dec
+    while True:
+        await ReadOnly()
+        if int(d.s_axis_tvalid.value):
+            if not int(d.s_axis_tready.value):
+                counts["stall"] += 1
+            elif int(d.s_axis_tlast.value):
+                counts["tlast"] += 1
+        await RisingEdge(dut.clk)
+
+
+@cocotb.test()
+async def test_soft_stall(dut):
+    source, _ = await start(dut, sink=False)
+    records, counts = [], {"stall": 0, "tlast": 0}
+    hold = cocotb.start_soon(hold_sink(dut, 0, records))
+    cocotb.start_soon(input_monitor(dut, counts))
+
+    # 4a. Packets of 30 back-to-back MassDeletes (40 bytes = 5 beats each)
+    def mass_deletes(seq):
+        msgs, exp = [], []
+        for i in range(30):
+            v = dict(VALUES, rpt_seq=1000 * seq + i, security_id=seq << 8 | i)
+            msgs.append(message(52, 17, 28, v))
+            exp.append(expect(seq, i, 52, 17, 28, v))
+        return packet(seq, msgs), exp
+
+    for n in [1, 2, 3, 4, 5, 8, 20]:
+        hold.cancel()
+        records.clear()
+        counts.update(stall=0, tlast=0)
+        hold = cocotb.start_soon(hold_sink(dut, n, records))
+
+        exp = []
+        for seq in range(3 * n, 3 * n + 3):
+            pkt, e = mass_deletes(seq)
+            await source.send(pkt)
+            exp += e
+        await ClockCycles(dut.clk, 40 * n + 20)
+
+        check(exp, records, f"hold {n}")
+        assert counts["tlast"] == 90, counts
+        if n <= 4:
+            assert counts["stall"] == 0, f"hold {n}: {counts['stall']} stall clocks"
+        else:
+            assert counts["stall"] > 0, f"hold {n}: expected stalls"
+        dut._log.info(f"hold {n}: {len(records)}/90 records, match, "
+                      f"decoder input stall clocks {counts['stall']}")
+
+
+# ---- 5. End to end ----
+async def run_e2e(dut, stall):
     source, sink = await start(dut, stall=stall)
     sets = sorted(DATA_DIR.glob("small")) + sorted(DATA_DIR.glob("scenarios/*"))
     assert sets, f"no generated data in {DATA_DIR}: run `make gen-data`"
+    failed = []
     for folder in sets:
-        sink.records.clear()
-        for payload in pcap.payloads(folder / "feedA.pcap"):
-            await source.send(payload)
-        await ClockCycles(dut.clk, 50)
-        expected = intent_to_records.expected(folder, "A")
-        check(expected, sink.records, folder.name)
-        dut._log.info(f"{folder.name}: {len(expected)} expected, {len(sink.records)} produced, match")
+        for feed in "AB":
+            sink.records.clear()
+            for payload in pcap.payloads(folder / f"feed{feed}.pcap"):
+                await source.send(payload)
+            await ClockCycles(dut.clk, 50)
+            expected = intent_to_records.expected(folder, feed)
+            errors = diff_records.diff(expected, sink.records)
+            result = "PASS" if not errors else "FAIL"
+            line = (f"E2E {folder.name:<17} feed{feed} stall={int(stall * 100):>2}% "
+                    f"expected={len(expected):>5} produced={len(sink.records):>5} {result}")
+            print(line, flush=True)
+            if errors:
+                failed.append(f"{folder.name} feed{feed}: " + "; ".join(errors[:3]))
+    assert not failed, " | ".join(failed)
 
 
 @cocotb.test()
-async def test_generated_no_stall(dut):
-    await run_sets(dut, 0.0)
+async def test_e2e_no_stall(dut):
+    await run_e2e(dut, 0.0)
 
 
 @cocotb.test()
-async def test_generated_stall(dut):
-    await run_sets(dut, 0.2)
+async def test_e2e_stall(dut):
+    await run_e2e(dut, 0.2)

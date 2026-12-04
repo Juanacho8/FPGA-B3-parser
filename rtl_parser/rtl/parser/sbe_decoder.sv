@@ -22,7 +22,9 @@
 //
 // 4. Backpressure
 //    The record register is the only buffer. While a record waits with
-//    m_rec_ready low, the input is stalled (s_axis_tready = 0).
+//    m_rec_ready low, the next message keeps filling the window; the input
+//    stalls only on that message's tlast beat (s_axis_tready = 0), until
+//    the waiting record is taken.
 
 module sbe_decoder
     import pkg_types::*;
@@ -62,7 +64,10 @@ module sbe_decoder
 
     // ---- 2. Handshake ----
     logic accept;
-    assign s_axis_tready = !rec_valid_q || m_rec_ready;
+    logic rec_waiting;   // a record is held and not taken this cycle
+
+    assign rec_waiting   = rec_valid_q && !m_rec_ready;
+    assign s_axis_tready = !(s_axis_tlast && rec_waiting);
     assign accept        = s_axis_tvalid && s_axis_tready;
 
     // ---- 3. Window including the current beat ----

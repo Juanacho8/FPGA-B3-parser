@@ -85,13 +85,16 @@ module msg_splitter
                   || (h_bl > h_len - 16'd12);
 
     // ---- 3. Per-cycle decisions ----
-    logic [4:0]  take;        // bytes removed from the front this cycle
+    //  3a-3b: the offered beat (tvalid, tkeep, tlast). Independent of
+    //         m_axis_tready, so a downstream tready may depend on tlast.
+    //  3c-3d: what the buffer and FSM do this cycle (depends on m_axis_tready).
     logic        emit;        // an output beat is offered (m_axis_tvalid)
     logic [3:0]  out_n;       // bytes in the offered beat, 0..8
     logic        complete;    // offered beat ends the message normally
     logic        truncated;   // offered beat ends the message early (packet ended)
     logic [15:0] rem_eff;     // bytes left in the message, counting this beat
     logic [15:0] want;        // min(8, rem_eff)
+    logic [4:0]  take;        // bytes removed from the front this cycle
     logic        hdr_capture; // packet header taken this cycle
     logic        pkt_done;    // packet fully handled this cycle
     state_t      state_d;
@@ -106,22 +109,47 @@ module msg_splitter
     // Room for 8 more bytes after this cycle's take.
     assign s_axis_tready = !last_in_q && ((cnt_q - take) <= 5'd8);
 
+    // 3a. Is a message beat offered? (message start with a good header, or body)
+    always_comb begin
+        rem_eff = (state_q == S_MSG_HDR) ? h_len : rem_q;
+        want    = (rem_eff < 16'd8) ? rem_eff : 16'd8;
+
+        emit = 1'b0;
+        case (state_q)
+            S_MSG_HDR:  emit = !(last_in_q && cnt_q < 5'd6)
+                            && (cnt_q >= 5'd8 || last_in_q)
+                            && !hdr_bad;
+            S_MSG_BODY: emit = 1'b1;
+            default:    ;
+        endcase
+
+        // 3b. Shape the offered beat: full `want` bytes, or what's left if the packet ended
+        out_n     = '0;
+        complete  = 1'b0;
+        truncated = 1'b0;
+        if (emit) begin
+            if ({11'd0, cnt_q} >= want) begin
+                out_n    = 4'(want);
+                complete = (want == rem_eff);
+            end else if (last_in_q) begin
+                out_n     = 4'(cnt_q);
+                truncated = 1'b1;
+            end else begin
+                emit = 1'b0;   // wait for more input bytes
+            end
+        end
+    end
+
+    // 3c. Bytes taken and next state when no beat is handed over
     always_comb begin
         take        = '0;
-        emit        = 1'b0;
-        out_n       = '0;
-        complete    = 1'b0;
-        truncated   = 1'b0;
         hdr_capture = 1'b0;
         pkt_done    = 1'b0;
         state_d     = state_q;
 
-        rem_eff = (state_q == S_MSG_HDR) ? h_len : rem_q;
-        want    = (rem_eff < 16'd8) ? rem_eff : 16'd8;
-
         case (state_q)
 
-            // 3a. Packet header: take all 16 bytes at once
+            // Packet header: take all 16 bytes at once
             S_PKT_HDR: begin
                 if (cnt_q == 5'd16) begin
                     take        = 5'd16;
@@ -134,27 +162,20 @@ module msg_splitter
                 end
             end
 
-            // 3b. Message start: packet over, header cut, header bad, or start emitting
+            // Message start: packet over, header cut, or header bad
             S_MSG_HDR: begin
                 if (last_in_q && cnt_q < 5'd6) begin
                     // Packet ended cleanly (0 bytes) or inside the header's first 6 bytes
                     take     = cnt_q;
                     pkt_done = 1'b1;
                     state_d  = S_PKT_HDR;
-                end else if (cnt_q >= 5'd8 || last_in_q) begin
-                    if (hdr_bad) begin
-                        take    = cnt_q;
-                        state_d = S_DROP;
-                    end else begin
-                        emit = 1'b1;
-                    end
+                end else if ((cnt_q >= 5'd8 || last_in_q) && hdr_bad) begin
+                    take    = cnt_q;
+                    state_d = S_DROP;
                 end
             end
 
-            // 3c. Message body
-            S_MSG_BODY: emit = 1'b1;
-
-            // 3d. Discard everything until the packet's tlast has been taken
+            // Discard everything until the packet's tlast has been taken
             S_DROP: begin
                 take = cnt_q;
                 if (last_in_q) begin
@@ -166,21 +187,8 @@ module msg_splitter
             default: ;
         endcase
 
-        // 3e. Shape the offered beat: full `want` bytes, or what's left if the packet ended
-        if (emit) begin
-            if ({11'd0, cnt_q} >= want) begin
-                out_n    = 4'(want);
-                complete = (want == rem_eff);
-            end else if (last_in_q) begin
-                out_n     = 4'(cnt_q);
-                truncated = 1'b1;
-            end else begin
-                emit = 1'b0;   // wait for more input bytes
-            end
-        end
-
-        // 3f. On handshake: remove the bytes, move on
-        if (emit && m_axis_tready) begin
+        // 3d. On handshake: remove the bytes, move on
+        if (fire) begin
             take = 5'(out_n);
             if (complete) begin
                 state_d = S_MSG_HDR;
