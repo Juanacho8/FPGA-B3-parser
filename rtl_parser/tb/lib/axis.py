@@ -3,6 +3,7 @@
 # 1. to_beats(payload): bytes -> list of (tdata, tkeep, tlast)
 # 2. AxisSource: drives beats, holds each one until tready
 # 3. AxisSink: collects beats; optional random tready stalls
+# 4. AxisPush: valid-only source (no tready), idle clocks between frames
 #
 # Handshakes are sampled in ReadOnly (just before the clock edge), so values
 # are final for the cycle.
@@ -88,4 +89,33 @@ class AxisSink:
                     int(self._sig("tlast").value),
                     side,
                 ))
+            await RisingEdge(self.clk)
+
+
+# ---- 4. Valid-only source ----
+class AxisPush:
+    """Drives one beat per clock, no tready. `bad` goes on the last beat."""
+
+    def __init__(self, dut, clk, prefix, bad=None):
+        self.clk = clk
+        self.tdata = getattr(dut, f"{prefix}_tdata")
+        self.tkeep = getattr(dut, f"{prefix}_tkeep")
+        self.tvalid = getattr(dut, f"{prefix}_tvalid")
+        self.tlast = getattr(dut, f"{prefix}_tlast")
+        self.bad = bad
+        self.tvalid.value = 0
+        if bad is not None:
+            bad.value = 0
+
+    async def send(self, frame, gap=3, bad=0):
+        for tdata, tkeep, tlast in to_beats(frame):
+            self.tdata.value = tdata
+            self.tkeep.value = tkeep
+            self.tlast.value = tlast
+            self.tvalid.value = 1
+            if self.bad is not None:
+                self.bad.value = bad if tlast else 0
+            await RisingEdge(self.clk)
+        self.tvalid.value = 0
+        for _ in range(gap):
             await RisingEdge(self.clk)

@@ -109,11 +109,11 @@ Cost:
   beats (16 Order_MBO of 84 bytes x 0.5). The real cost is up to about 8 beats
   (~51 ns) of lag accumulating on the last Orders of a dense packet, recovered
   before the next packet.
-* **Hardware needs a ~16-beat buffer** in front of msg_splitter, because the
-  MAC cannot be backpressured. Not needed in Phase 1 simulation, where the
-  source waits on tready.
-* Revisit in Phase 5: a faster core clock, or pass-through (keep the original
-  lanes and give the decoder the start lane).
+* **Hardware needs a buffer** in front of msg_splitter, because the MAC
+  cannot be backpressured (section 8: it sits between feed_arbiter and
+  msg_splitter). Estimated ~16 beats; the eth_rx chain test measures up to
+  33 beats with every generated set replayed back to back at line rate.
+* Alternatives: section 9.
 
 ## 6. Record timing
 
@@ -148,7 +148,73 @@ a larger blockLength (e.g. v18) wait for their extra bytes.
 * **Rate:** the shortest decoded message (MassDeleteOrders_MBO_52) is 5
   beats, so sbe_decoder produces at most one record every 5 clocks.
 
-## 8. Planned additions
+## 8. eth_rx: Ethernet/IPv4/UDP to B3 packet
+
+Input: one Ethernet frame per tlast, FCS removed, valid-only (a MAC cannot
+be paused), with a bad-frame flag on the last beat. Output: the UDP payload,
+byte 0 in lane 0, valid-only, tagged with feed (A/B) and channel from the
+feed table, bad flag on the last beat.
+
+**Header rules.** Anything that fails one is dropped and counted by reason:
+
+| Check | Drop reason |
+|---|---|
+| 0, 1 or 2 VLAN tags (TPID 0x8100 or 0x88A8), then EtherType 0x0800 | etype |
+| IPv4 version 4, IHL 5..15 (options allowed) | ip |
+| Protocol 17 (UDP) | proto |
+| Not a fragment: MF = 0 and fragment offset = 0 | frag |
+| Destination IP:port in the feed table | dest |
+| Frame reaches the payload; UDP length > 8 | short |
+
+* IP and UDP checksums are not verified.
+* The first four checks run when byte 31 has arrived (beat 3); destination
+  and UDP length when the UDP header is complete. A frame that ends before
+  its check counts as short.
+* The feed table (destination IP:port -> feed, channel) is a parameter for
+  now; runtime-loadable registers come later.
+
+**Shift and latency.** Payload offset = 14 + 4 x tags + 4 x IHL + 8 = 42..90
+bytes, known from the beat holding the UDP header, before the payload
+starts. With offset = 8 x h + sh (sh = 1..8), output beat k is lanes sh..7
+of input beat h + k followed by lanes 0..sh-1 of beat h + k + 1, registered:
+1 clock after the input beat holding its last byte.
+
+| Headers | Offset | sh |
+|---|---|---|
+| no tag, IHL 5 | 42 | 2 |
+| 1 tag, IHL 5 | 46 | 6 |
+| 2 tags, IHL 5 | 50 | 2 |
+| no tag, IHL 6 | 46 | 6 |
+| 2 tags, IHL 15 | 90 | 2 |
+
+Two cases add a clock on the frame's last output beat only:
+
+* The payload ends in lanes sh..7 of the frame's last beat. Those bytes
+  complete on the same clock as the previous output beat, so they leave one
+  clock later (2 clocks after the frame's last beat). The next frame's
+  headers produce no output, so this never delays it.
+* Ethernet padding (frames under 60 bytes): the payload ends before the
+  frame. tkeep/tlast follow the UDP length; the last output beat is held
+  until the frame's last beat, so it can carry the bad flag.
+
+**Bad-frame policy.** A frame the MAC flags is forwarded as it arrives, with
+m_bad on its last output beat; it is not held for the FCS. Handling it as a
+gap (discard the packet, let sequence checks recover) is for a later phase.
+
+**Input buffer.** eth_rx and feed_arbiter run at line rate. The buffer
+absorbing msg_splitter's realignment cost (section 5) sits between
+feed_arbiter and msg_splitter, the first block that can fall behind.
+
+## 9. Alternatives to revisit after v1
+
+* **msg_splitter pass-through** instead of realignment: keep the original
+  lanes and give the decoder the start lane. Saves 1 clock per message.
+* **msg_splitter skips the network headers itself** instead of eth_rx
+  realigning the payload first. Saves 1 clock per packet.
+* **Hold each frame until the FCS is confirmed**: never forwards a bad
+  frame, at up to ~1.1 us added per packet (a 1,500-byte frame at 10 Gb/s).
+
+## 10. Planned additions
 
 * **Phase 3 (ID lookup):** an early sideband from sbe_decoder with securityID
   and templateId, valid as soon as message bytes 12-19 arrive (securityID is

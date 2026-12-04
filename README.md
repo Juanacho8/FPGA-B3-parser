@@ -17,4 +17,4 @@ Run from the repo root. Simulation uses Verilator and cocotb from `.venv`.
 | `make e2e` | `msg_splitter -> sbe_decoder` on every generated set, feeds A and B, with 0% and 20% random stalls; records diffed byte for byte against `intent.jsonl`; one summary line per run |
 | `make clean` | Removes simulation build outputs |
 
-`sim-sbe_decoder`, `sim-all` and `e2e` need `make gen-data` first.
+`sim-sbe_decoder`, `sim-eth_chain` (eth_rx -> FIFO -> msg_splitter -> sbe_decoder on every set), `sim-all` and `e2e` need `make gen-data` first.
